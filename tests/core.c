@@ -16,7 +16,40 @@ static int stop(const char *key, int distance, void *data) {
     (void)key; (void)distance; (void)data;
     return 42;
 }
+
+static void test_counted_keys(void) {
+    ttrie *trie = ttrie_create_counted();
+    assert(trie);
+    assert(ttrie_insert(trie, "aa") == 0);
+    assert(ttrie_insert(trie, "aa") == 0);
+    assert(ttrie_rename(trie, "aa", "a") == 0);
+    assert(ttrie_count(trie, "aa") == 1 && ttrie_count(trie, "a") == 1);
+    assert(ttrie_rename(trie, "a", "aa") == 0);
+    assert(!ttrie_contains(trie, "a") && ttrie_count(trie, "aa") == 2);
+    assert(ttrie_remove(trie, "aa") == 0 && ttrie_count(trie, "aa") == 1);
+    assert(ttrie_remove(trie, "aa") == 0 && !ttrie_contains(trie, "aa"));
+    assert(ttrie_remove(trie, "aa") == -1);
+    assert(ttrie_rename(trie, "aa", "aa") == -1);
+    ttrie_destroy(trie);
+}
+
+static void test_count_limit(void) {
+    const unsigned char bytes[] = {'T','T','R','I','E',0,2,0, 0,0,0,2,
+                                   1,'a',255,255,255,255, 1,'b',0,0,0,1};
+    ttrie *trie = ttrie_load(bytes, sizeof(bytes));
+    assert(trie && ttrie_count(trie, "a") == UINT32_MAX);
+    assert(ttrie_insert(trie, "a") == -1);
+    assert(ttrie_rename(trie, "a", "a") == 0);
+    assert(ttrie_rename(trie, "b", "a") == -1);
+    assert(ttrie_count(trie, "a") == UINT32_MAX && ttrie_count(trie, "b") == 1);
+    assert(ttrie_remove(trie, "a") == 0);
+    assert(ttrie_count(trie, "a") == UINT32_MAX - 1);
+    ttrie_destroy(trie);
+}
+
 int main(void) {
+    test_counted_keys();
+    test_count_limit();
     ttrie *trie = ttrie_create();
     assert(trie);
     const char *keys[] = {"xyzxyz", "tk", "tclx", "tcl", "tcl", "tcl-tk", "abc", "a+c", "a-c", "a_c", "a.c"};

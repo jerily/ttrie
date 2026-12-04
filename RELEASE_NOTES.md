@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.2.1
+
+- Add opt-in counted tries and operations to count, remove, or rename a key in C and Tcl.
+- Existing v1 exports load without migration. Counted tries use v2 to preserve duplicate counts.
+
 ## 0.2.0 — 2026-11-07
 
 - Add portable binary snapshots and direct C/Tcl loading of built indexes.
