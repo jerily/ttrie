@@ -2,7 +2,7 @@
 
 ## 0.4.0
 
-- Tcl 9 adds `create -unit codepoint`. Searches inherit the unit, including after loading a v2 snapshot.
+- The Tcl extension requires Tcl 9.x. Use `create -unit codepoint` for Unicode search. Searches inherit the unit, including after loading a v2 snapshot.
 - Use `create -counted` for duplicate keys. Existing byte snapshots load directly.
 
 ## 0.3.0

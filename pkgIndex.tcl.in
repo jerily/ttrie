@@ -1,2 +1,2 @@
-if {![package vsatisfies [package provide Tcl] @TTRIE_TCL_REQUIREMENT@]} {return}
+if {![package vsatisfies [package provide Tcl] 9.0-10]} {return}
 package ifneeded ttrie @PROJECT_VERSION@ @TTRIE_LOAD@

@@ -56,8 +56,7 @@ an existing key merges the two keys.
 
 ## Build
 
-Requires a C11 compiler, CMake 3.18+, and Tcl 8.6 or 9.x development files for the
-optional extension. Build against the Tcl major version used at runtime.
+Requires a C11 compiler and CMake 3.18+. The optional extension requires Tcl 9.x.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -66,18 +65,15 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /your/prefix
 ```
 
-Shared builds define `USE_TCL_STUBS`, link only the Tcl stub archive, and call
-`Tcl_InitStubs` for Tcl 8.6 or 9.0 according to the headers' major version. They
-do not require or link the full Tcl runtime library. Static wrappers use the
-embedding application's Tcl runtime, as in tjson.
+Shared builds define `USE_TCL_STUBS`, link the Tcl stub archive, and initialize
+the Tcl 9.0 stubs. Static wrappers use the embedding application's Tcl runtime.
 
 Use `-DTCL_INCLUDE_PATH=...`, `-DTCL_STUB_LIBRARY=...` and `-DTCL_TCLSH=...` to
 select a Tcl installation, or use `TCL_INCLUDE_DIR`/`TCL_LIBRARY_DIR` as search
 hints. `TCL_LIBRARY` is needed only for static embedding tests.
 `-DTTRIE_BUILD_TCL=OFF` builds only
 the static C library; `-DBUILD_SHARED_LIBS=OFF` also makes the Tcl wrapper static
-for embedding. Register `Ttrie_Init` with `Tcl_StaticLibrary` (Tcl 9) or
-`Tcl_StaticPackage` (Tcl 8.6), under `Ttrie`, before loading a static package.
+for embedding. Register `Ttrie_Init` with `Tcl_StaticLibrary` under `Ttrie` before loading a static package.
 Link both `libttrie.a` and `libttrie_core.a` when embedding the wrapper.
 
 ## C API
