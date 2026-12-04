@@ -17,6 +17,28 @@ static int stop(const char *key, int distance, void *data) {
     return 42;
 }
 
+/* A tilde introduces a two-byte unit; only "~a" is valid in this alphabet. */
+static int32_t decode_test_unit(const char *bytes, size_t length, void *context) {
+    (void)context;
+    if (bytes[0] != '~') { return (unsigned char)bytes[0]; }
+    if (length == 1) { return TTRIE_UNIT_INCOMPLETE; }
+    return bytes[1] == 'a' ? 256 : TTRIE_UNIT_INVALID;
+}
+
+static void test_search_units(void) {
+    ttrie *trie = ttrie_create();
+    assert(trie && ttrie_insert(trie, "~") == 0 && ttrie_insert(trie, "~b") == 0);
+    assert(ttrie_insert(trie, "~a") == 0);
+    results found = {0};
+    assert(ttrie_search_units(trie, "x", 1, decode_test_unit, NULL, collect, &found) == 0);
+    assert(found.count == 1 && !strcmp(found.keys[0], "~a") && found.distances[0] == 1);
+    assert(ttrie_search_units(trie, "x", 1, decode_test_unit, NULL, stop, NULL) == 42);
+    assert(ttrie_search_units(trie, "~a", 0, decode_test_unit, NULL, stop, NULL) == 42);
+    assert(ttrie_search_units(trie, "~", 0, decode_test_unit, NULL, stop, NULL) == -1);
+    assert(ttrie_search_units(trie, "~b", 0, decode_test_unit, NULL, stop, NULL) == -1);
+    ttrie_destroy(trie);
+}
+
 static void test_counted_keys(void) {
     ttrie *trie = ttrie_create_counted();
     assert(trie);
@@ -48,6 +70,7 @@ static void test_count_limit(void) {
 }
 
 int main(void) {
+    test_search_units();
     test_counted_keys();
     test_count_limit();
     ttrie *trie = ttrie_create();

@@ -5,7 +5,7 @@ String trie with exact lookup and fuzzy search for C and Tcl.
 ## Rules
 
 - Return all matches within Levenshtein distance 0–2, sorted by distance then byte order.
-- Preserve case and punctuation. Distance counts byte insertions, deletions and substitutions; transpositions cost two edits.
+- Preserve case and punctuation. Distance counts insertions, deletions and substitutions in bytes by default. Transpositions cost two edits.
 - Accept nonempty keys and queries up to 255 bytes. The default trie deduplicates keys. A counted trie tracks each insertion.
 - Keep application policy and registry access in callers. The C library has no Tcl dependency.
 
@@ -24,9 +24,23 @@ $trie destroy
 
 `create command_name ?keys?` returns the fully qualified command name and rejects
 existing commands. `search query ?max_distance?` defaults to 2 and returns a list
-of dictionaries; no matches returns an empty list. Commands own their trie and
-release it on deletion or interpreter teardown. Tcl keys use UTF-8 byte distance,
-not Unicode character distance, and cannot contain NUL.
+of dictionaries. An empty list means no matches. Commands own their trie and
+release it on deletion or interpreter teardown. Tcl keys cannot contain NUL.
+
+On Tcl 9, append `-unit byte` or `-unit codepoint` to select the edit unit.
+Each Unicode code point counts as one unit, including a combining mark or an
+individual emoji. Matching performs no normalization. Both units search the
+same trie, including existing v1 and v2 exports. Code-point search skips keys
+whose bytes are invalid UTF-8. Tcl 8.6 can export supplementary characters as
+surrogate pairs. To find those keys by code point, reinsert the original text
+using Tcl 9.
+
+```tcl
+package require ttrie 0.3.0
+set trie [::ttrie::create names {café}]
+$trie search cafe 1 -unit codepoint   ;# {name café distance 1}
+$trie destroy
+```
 
 ```tcl
 package require ttrie 0.2.1
@@ -73,7 +87,7 @@ Link both `libttrie.a` and `libttrie_core.a` when embedding the wrapper.
 ## C API
 
 ```cmake
-find_package(ttrie 0.2 CONFIG REQUIRED)
+find_package(ttrie 0.3 CONFIG REQUIRED)
 target_link_libraries(your_target PRIVATE ttrie::core)
 ```
 
@@ -83,6 +97,10 @@ calls a visitor for each matching name and distance; a nonzero visitor return
 stops the search and is propagated. Keys passed to visitors are borrowed only
 for that call. Insert/search return `-1` for invalid input; insert also returns
 `-1` on allocation failure. Creation returns NULL on allocation failure.
+
+`ttrie_search_units` accepts a caller-supplied decoder for variable-width
+units. It rejects malformed queries and skips malformed keys. Pass NULL for the
+decoder to use byte distance.
 
 Use `ttrie_create_counted` to count insertions and `ttrie_count` to read a count.
 `ttrie_remove` and `ttrie_rename` return 0 on success and -1 on failure. Inserting

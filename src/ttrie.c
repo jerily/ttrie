@@ -256,7 +256,9 @@ fail:
 }
 
 typedef struct {
-    const unsigned char *query;
+    uint32_t query[TTRIE_MAX_LENGTH];
+    ttrie_decode_unit decode;
+    void *decode_context;
     size_t length;
     int distance;
     ttrie_visitor visitor;
@@ -266,26 +268,75 @@ typedef struct {
 
 static uint16_t minimum(uint16_t a, uint16_t b) { return a < b ? a : b; }
 
-static int visit_matches(const node *current, const uint16_t *previous,
-                         size_t depth, search_state *state) {
-    uint16_t row[TTRIE_MAX_LENGTH + 1];
-    row[0] = (uint16_t)depth;
-    uint16_t best = row[0];
-    for (size_t i = 1; i <= state->length; ++i) {
-        row[i] = minimum(minimum(row[i - 1] + 1, previous[i] + 1),
-                         previous[i - 1] + (current->byte != state->query[i - 1]));
-        best = minimum(best, row[i]);
-    }
+/* The byte search completes a unit at every edge. A text decoder may need
+ * several successive edges before it can return a code point. */
+static int32_t read_unit(const search_state *state, const char *bytes, size_t length) {
+    if (!state->decode) { return (unsigned char)bytes[0]; }
+    return state->decode(bytes, length, state->decode_context);
+}
+
+static int visit_matches(const node *current, const uint16_t *previous, size_t depth,
+                         size_t unit_start, search_state *state) {
     state->key[depth - 1] = (char)current->byte;
-    if (current->count && row[state->length] == state->distance) {
-        state->key[depth] = '\0';
-        int status = state->visitor(state->key, state->distance, state->context);
+    int32_t unit = read_unit(state, state->key + unit_start, depth - unit_start);
+    if (unit == TTRIE_UNIT_INVALID) { return 0; }
+
+    /* A partial character extends the byte path but still uses the parent's
+     * distance row. Only a complete character can match a key or prune a path. */
+    uint16_t row[TTRIE_MAX_LENGTH + 1];
+    if (unit != TTRIE_UNIT_INCOMPLETE) {
+        row[0] = previous[0] + 1;
+        uint16_t best = row[0];
+        for (size_t i = 1; i <= state->length; ++i) {
+            row[i] = minimum(minimum(row[i - 1] + 1, previous[i] + 1),
+                             previous[i - 1] + ((uint32_t)unit != state->query[i - 1]));
+            best = minimum(best, row[i]);
+        }
+        if (best > state->distance) { return 0; }
+        if (current->count && row[state->length] == state->distance) {
+            state->key[depth] = '\0';
+            int status = state->visitor(state->key, state->distance, state->context);
+            if (status) { return status; }
+        }
+        previous = row;
+        unit_start = depth;
+    }
+    for (const node *child = current->child; child; child = child->next) {
+        int status = visit_matches(child, previous, depth + 1, unit_start, state);
         if (status) { return status; }
     }
-    // A prefix whose entire row exceeds the threshold cannot produce a match.
-    if (best <= state->distance) {
-        for (const node *child = current->child; child; child = child->next) {
-            int status = visit_matches(child, row, depth + 1, state);
+    return 0;
+}
+
+int ttrie_search_units(const ttrie *trie, const char *query, int max_distance,
+                       ttrie_decode_unit decode, void *decode_context,
+                       ttrie_visitor visitor, void *context) {
+    size_t length = key_length(query);
+    if (!trie || !length || !visitor || max_distance < 0 || max_distance > TTRIE_MAX_DISTANCE) {
+        return -1;
+    }
+    search_state state = {
+        .decode = decode, .decode_context = decode_context, .visitor = visitor, .context = context
+    };
+    size_t unit_start = 0;
+    for (size_t end = 1; end <= length; ++end) {
+        int32_t unit = read_unit(&state, query + unit_start, end - unit_start);
+        if (unit == TTRIE_UNIT_INVALID) { return -1; }
+        if (unit == TTRIE_UNIT_INCOMPLETE) { continue; }
+        state.query[state.length++] = (uint32_t)unit;
+        unit_start = end;
+    }
+    if (unit_start != length) { return -1; }
+
+    if (ttrie_contains(trie, query)) {
+        int status = visitor(query, 0, context);
+        if (status) { return status; }
+    }
+    uint16_t initial[TTRIE_MAX_LENGTH + 1];
+    for (size_t i = 0; i <= state.length; ++i) { initial[i] = (uint16_t)i; }
+    for (state.distance = 1; state.distance <= max_distance; ++state.distance) {
+        for (const node *child = trie->root.child; child; child = child->next) {
+            int status = visit_matches(child, initial, 1, 0, &state);
             if (status) { return status; }
         }
     }
@@ -294,23 +345,5 @@ static int visit_matches(const node *current, const uint16_t *previous,
 
 int ttrie_search(const ttrie *trie, const char *query, int max_distance,
                  ttrie_visitor visitor, void *context) {
-    size_t length = key_length(query);
-    if (!trie || !length || !visitor || max_distance < 0 || max_distance > TTRIE_MAX_DISTANCE) {
-        return -1;
-    }
-    if (ttrie_contains(trie, query)) {
-        int status = visitor(query, 0, context);
-        if (status) { return status; }
-    }
-    uint16_t initial[TTRIE_MAX_LENGTH + 1];
-    for (size_t i = 0; i <= length; ++i) { initial[i] = (uint16_t)i; }
-    search_state state = {(const unsigned char *)query, length, 0, visitor, context, {0}};
-    // At most two pruned traversals keep results ordered without storing matches.
-    for (state.distance = 1; state.distance <= max_distance; ++state.distance) {
-        for (const node *child = trie->root.child; child; child = child->next) {
-            int status = visit_matches(child, initial, 1, &state);
-            if (status) { return status; }
-        }
-    }
-    return 0;
+    return ttrie_search_units(trie, query, max_distance, NULL, NULL, visitor, context);
 }

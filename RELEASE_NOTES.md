@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.3.0
+
+- Tcl 9 adds `search query ?max_distance? -unit codepoint` for Unicode edit distance. Byte distance remains the default on Tcl 8.6 and 9.
+- Existing v1 and v2 exports load directly. Code-point search requires valid UTF-8 keys.
+
 ## 0.2.1
 
 - Add opt-in counted tries and operations to count, remove, or rename a key in C and Tcl.
