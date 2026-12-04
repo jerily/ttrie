@@ -27,24 +27,20 @@ existing commands. `search query ?max_distance?` defaults to 2 and returns a lis
 of dictionaries. An empty list means no matches. Commands own their trie and
 release it on deletion or interpreter teardown. Tcl keys cannot contain NUL.
 
-On Tcl 9, append `-unit byte` or `-unit codepoint` to select the edit unit.
-Each Unicode code point counts as one unit, including a combining mark or an
-individual emoji. Matching performs no normalization. Both units search the
-same trie, including existing v1 and v2 exports. Code-point search skips keys
-whose bytes are invalid UTF-8. Tcl 8.6 can export supplementary characters as
-surrogate pairs. To find those keys by code point, reinsert the original text
-using Tcl 9.
+On Tcl 9, `create -unit codepoint` stores one Unicode scalar per trie edge.
+Search inherits the unit. An explicit search unit must match the trie. Byte
+is the default. Add `-counted` to either unit to track duplicate keys.
 
 ```tcl
-package require ttrie 0.3.0
-set trie [::ttrie::create names {café}]
-$trie search cafe 1 -unit codepoint   ;# {name café distance 1}
+package require ttrie 0.4.0
+set trie [::ttrie::create -unit codepoint names {café}]
+$trie search cafe 1   ;# {name café distance 1}
 $trie destroy
 ```
 
 ```tcl
-package require ttrie 0.2.1
-set trie [::ttrie::create_counted titles {Atlas Atlas {Atlas Maps}}]
+package require ttrie 0.4.0
+set trie [::ttrie::create -counted titles {Atlas Atlas {Atlas Maps}}]
 $trie rename Atlas Orion
 $trie count Atlas       ;# 1
 $trie remove Atlas
@@ -87,7 +83,7 @@ Link both `libttrie.a` and `libttrie_core.a` when embedding the wrapper.
 ## C API
 
 ```cmake
-find_package(ttrie 0.3 CONFIG REQUIRED)
+find_package(ttrie 0.4 CONFIG REQUIRED)
 target_link_libraries(your_target PRIVATE ttrie::core)
 ```
 
@@ -134,19 +130,20 @@ snapshot, rejecting existing commands and malformed or unknown-format data.
 Read and write snapshots with binary channels (`open path wb` / `open path rb`).
 The caller owns file IO; loading never evaluates Tcl or rebuilds the index.
 
-**Existing v1 exports load directly without migration.** Default tries still write
-v1, including after loading an old export. Counted tries write v2, which requires
-ttrie 0.2.1 or later. To recover historical duplicate counts, build a counted
-trie once from the original entries.
+Existing v1 byte sets and v2 counted byte exports load directly. Rebuild from
+the source keys once to switch units. Tcl 9 saves and restores Unicode tries
+in v2, including their counting mode.
 
-The header contains the six bytes `54 54 52 49 45 00`, a version byte, a reserved
-zero byte and a big-endian 32-bit node count. Records follow in preorder, with
-siblings sorted by unsigned byte. Empty tries have zero records.
+The six-byte magic `TTRIE\0` is followed by a version byte, a format byte and
+a big-endian 32-bit node count. Preorder records begin with a one-byte depth.
+Scalar labels and occurrence counts are big-endian 32-bit integers.
 
-| Version | Bytes per node | Record |
-| --- | --- | --- |
-| 1 | 3 | Depth (1–255), key byte, terminal flag (0 or 1) |
-| 2 | 6 | Depth (1–255), key byte, big-endian 32-bit occurrence count |
+| Version | Format | Bytes per node | Fields after depth |
+| --- | --- | --- | --- |
+| 1 | 0 | 3 | Byte, terminal flag |
+| 2 | 0 | 6 | Byte, occurrence count |
+| 2 | 1 | 6 | Scalar, terminal flag |
+| 2 | 2 | 9 | Scalar, occurrence count |
 
 Both formats are deterministic and portable. Tcl snapshots are limited to
 `INT_MAX` bytes. In C, use `ttrie_serialize` and `ttrie_load`, and release

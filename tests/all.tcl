@@ -1,5 +1,5 @@
 package require tcltest 2
-package require -exact ttrie 0.3.0
+package require -exact ttrie 0.4.0
 namespace import ::tcltest::test
 ::tcltest::testConstraint tcl9 [package vsatisfies [info patchlevel] 9]
 ::tcltest::testConstraint tcl8 [package vsatisfies [info patchlevel] 8]
@@ -93,15 +93,16 @@ test reference-1 {Exhaustive insertions, deletions, substitutions and pruning} -
 } -result ok
 
 test search-unit-1 {Byte default and explicit code-point distance} -constraints tcl9 -body {
-    ::ttrie::create names {café}
-    list [names search cafe 1] [names search cafe 1 -unit byte] \
-        [names search cafe 1 -unit codepoint] [names search café 0 -unit codepoint]
-} -cleanup {names destroy} -result {{} {} {{name café distance 1}} {{name café distance 0}}}
+    ::ttrie::create bytes {café}
+    ::ttrie::create -unit codepoint names {café}
+    list [bytes search cafe 1] [catch {names search cafe 1 -unit byte}] \
+        [names search cafe 1] [names search café 0 -unit codepoint]
+} -cleanup {names destroy; bytes destroy} -result {{} 1 {{name café distance 1}} {{name café distance 0}}}
 
 test search-unit-2 {Unicode distances and ordering across both snapshot formats} -constraints tcl9 -body {
     set keys [lsort [list e é "e\u0301" 中 中文 😀 😁 a😀 😀a "\U0010ffff"]]
-    foreach create {::ttrie::create ::ttrie::create_counted} {
-        $create original [concat [lreverse $keys] é]
+    foreach options {{} {-counted}} {
+        ::ttrie::create -unit codepoint {*}$options original [concat [lreverse $keys] é]
         ::ttrie::load names [original serialize]
         original destroy
         foreach query [concat $keys [list "😀\u0301" a中]] {
@@ -110,7 +111,7 @@ test search-unit-2 {Unicode distances and ordering across both snapshot formats}
                 set d [distance $key $query]
                 if {$d <= 2} {lappend expected [list name $key distance $d]}
             }
-            if {[names search $query -unit codepoint] ne [lsort -integer -index 3 $expected]} {
+            if {[names search $query] ne [lsort -integer -index 3 $expected]} {
                 error "unexpected matches for $query"
             }
         }
@@ -119,16 +120,29 @@ test search-unit-2 {Unicode distances and ordering across both snapshot formats}
     return ok
 } -cleanup {catch {names destroy}; catch {original destroy}} -result ok
 
-test search-unit-3 {Malformed UTF-8 keys from C snapshots do not match} -constraints tcl9 -body {
-    # Include a truncated prefix, its valid descendant, an overlong sequence,
-    # a surrogate and an isolated continuation byte.
-    set records {016101 018001 01c000 028001 01c301 02a901 01ed00 02a000 038001}
-    ::ttrie::load names [binary decode hex 545452494500010000000009[join $records {}]]
-    names search a 1 -unit codepoint
-} -cleanup {names destroy} -result {{name a distance 0} {name é distance 1}}
+test scalar-snapshot {V2 stores one node per scalar and preserves counted mutations} -constraints tcl9 -body {
+    ::ttrie::create -counted -unit codepoint names {😀 😀 😀é}
+    set bytes [names serialize]
+    ::ttrie::load copy $bytes
+    copy rename 😀 中
+    copy remove 😀
+    copy insert 中
+    list [binary encode hex $bytes] [copy count 😀] [copy count 中] [copy contains 😀é] [copy search 中 0]
+} -cleanup {names destroy; copy destroy} -result {545452494500020200000002010001f6000000000202000000e900000001 0 2 1 {{name 中 distance 0}}}
+
+test scalar-invalid {Malformed v2 scalars, counts, flags and oversized UTF-8 paths are rejected} -constraints tcl9 -body {
+    set long {}
+    for {set i 1} {$i <= 64} {incr i} {append long [format %02x $i]0001f60001}
+    foreach hex [list 545452494500020100000001010000d80001 545452494500020100000001010011000001 \
+        545452494500020100000001010000006102 545452494500020300000000 545452494500020100000040$long] {
+        if {![catch {::ttrie::load bad [binary decode hex $hex]}]} {error "accepted invalid snapshot"}
+    }
+    ::ttrie::create -unit codepoint names {ok}
+    list [catch {names rename ok [format %c 0xd800]}] [names contains ok] [info commands ::ttrie::create_counted]
+} -cleanup {names destroy} -result {1 1 {}}
 
 test search-unit-4 {Accept -unit as a query and reject invalid options} -constraints tcl9 -body {
-    ::ttrie::create names {-unit}
+    ::ttrie::create -unit codepoint names {-unit}
     list [names search -unit 0 -unit codepoint] [catch {names search a -unit code}] \
         [catch {names search a 1 -units byte}] [catch {names search a 3 -unit codepoint}]
 } -cleanup {names destroy} -result {{{name -unit distance 0}} 1 1 1}
@@ -208,7 +222,7 @@ test snapshot-legacy {A v1 export retains set semantics and identical bytes} -bo
 } -cleanup {names destroy} -result {1 1 1 1 0}
 
 test counted-1 {Each occurrence survives export and search returns each key once} -body {
-    ::ttrie::create_counted names {atlas atlas {atlas maps} orion}
+    ::ttrie::create -counted names {atlas atlas {atlas maps} orion}
     ::ttrie::load copy [names serialize]
     set result [list [copy count atlas] [copy search atles 1]]
     copy rename atlas orion
@@ -221,7 +235,7 @@ test counted-1 {Each occurrence survives export and search returns each key once
 } -cleanup {names destroy; copy destroy} -result {2 {{name atlas distance 1}} 1 2 0 1 1 1 3}
 
 test counted-2 {Removing the last occurrence prunes its branch and preserves counted mode} -body {
-    ::ttrie::create_counted names {a a ab b}
+    ::ttrie::create -counted names {a a ab b}
     set result [list [binary encode hex [names serialize]]]
     foreach key {a ab a b} {names remove $key}
     lappend result [binary encode hex [names serialize]]

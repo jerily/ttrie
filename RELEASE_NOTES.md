@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.4.0
+
+- Tcl 9 adds `create -unit codepoint`. Searches inherit the unit, including after loading a v2 snapshot.
+- Use `create -counted` for duplicate keys. Existing byte snapshots load directly.
+
 ## 0.3.0
 
 - Tcl 9 adds `search query ?max_distance? -unit codepoint` for Unicode edit distance. Byte distance remains the default on Tcl 8.6 and 9.
