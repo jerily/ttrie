@@ -1,8 +1,6 @@
 package require tcltest 2
 package require -exact ttrie 0.4.0
 namespace import ::tcltest::test
-::tcltest::testConstraint tcl9 [package vsatisfies [info patchlevel] 9]
-::tcltest::testConstraint tcl8 [package vsatisfies [info patchlevel] 8]
 
 test search-1 {All distances and deterministic ties; duplicates are idempotent} -body {
     set trie [::ttrie::create names {tk tclx tcl tcl abc tcl-tk}]
@@ -92,14 +90,14 @@ test reference-1 {Exhaustive insertions, deletions, substitutions and pruning} -
     return ok
 } -result ok
 
-test search-unit-1 {Byte default and explicit code-point distance} -constraints tcl9 -body {
+test search-unit-1 {Byte default and explicit code-point distance} -body {
     ::ttrie::create bytes {café}
     ::ttrie::create -unit codepoint names {café}
     list [bytes search cafe 1] [catch {names search cafe 1 -unit byte}] \
         [names search cafe 1] [names search café 0 -unit codepoint]
 } -cleanup {names destroy; bytes destroy} -result {{} 1 {{name café distance 1}} {{name café distance 0}}}
 
-test search-unit-2 {Unicode distances and ordering across both snapshot formats} -constraints tcl9 -body {
+test search-unit-2 {Unicode distances and ordering across both snapshot formats} -body {
     set keys [lsort [list e é "e\u0301" 中 中文 😀 😁 a😀 😀a "\U0010ffff"]]
     foreach options {{} {-counted}} {
         ::ttrie::create -unit codepoint {*}$options original [concat [lreverse $keys] é]
@@ -120,7 +118,7 @@ test search-unit-2 {Unicode distances and ordering across both snapshot formats}
     return ok
 } -cleanup {catch {names destroy}; catch {original destroy}} -result ok
 
-test scalar-snapshot {V2 stores one node per scalar and preserves counted mutations} -constraints tcl9 -body {
+test scalar-snapshot {V2 stores one node per scalar and preserves counted mutations} -body {
     ::ttrie::create -counted -unit codepoint names {😀 😀 😀é}
     set bytes [names serialize]
     ::ttrie::load copy $bytes
@@ -130,7 +128,7 @@ test scalar-snapshot {V2 stores one node per scalar and preserves counted mutati
     list [binary encode hex $bytes] [copy count 😀] [copy count 中] [copy contains 😀é] [copy search 中 0]
 } -cleanup {names destroy; copy destroy} -result {545452494500020200000002010001f6000000000202000000e900000001 0 2 1 {{name 中 distance 0}}}
 
-test scalar-invalid {Malformed v2 scalars, counts, flags and oversized UTF-8 paths are rejected} -constraints tcl9 -body {
+test scalar-invalid {Malformed v2 scalars, counts, flags and oversized UTF-8 paths are rejected} -body {
     set long {}
     for {set i 1} {$i <= 64} {incr i} {append long [format %02x $i]0001f60001}
     foreach hex [list 545452494500020100000001010000d80001 545452494500020100000001010011000001 \
@@ -141,16 +139,11 @@ test scalar-invalid {Malformed v2 scalars, counts, flags and oversized UTF-8 pat
     list [catch {names rename ok [format %c 0xd800]}] [names contains ok] [info commands ::ttrie::create_counted]
 } -cleanup {names destroy} -result {1 1 {}}
 
-test search-unit-4 {Accept -unit as a query and reject invalid options} -constraints tcl9 -body {
+test search-unit-4 {Accept -unit as a query and reject invalid options} -body {
     ::ttrie::create -unit codepoint names {-unit}
     list [names search -unit 0 -unit codepoint] [catch {names search a -unit code}] \
         [catch {names search a 1 -units byte}] [catch {names search a 3 -unit codepoint}]
 } -cleanup {names destroy} -result {{{name -unit distance 0}} 1 1 1}
-
-test search-unit-8.6 {Tcl 8.6 retains the byte search signature} -constraints tcl8 -body {
-    ::ttrie::create names {café}
-    list [names search cafe 1] [catch {names search cafe 1 -unit codepoint}]
-} -cleanup {names destroy} -result {{} 1}
 
 test snapshot-1 {Portable format has deterministic bytes} -body {
     ::ttrie::create original {a}
