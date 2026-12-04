@@ -39,11 +39,12 @@ static int append_match(const char *key, int distance, void *context) {
 }
 
 static int trie_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
-    static const char *operations[] = {"insert", "contains", "search", "destroy", "serialize", NULL};
-    enum {INSERT, CONTAINS, SEARCH, DESTROY, SERIALIZE};
+    static const char *operations[] = {"insert", "contains", "count", "remove", "rename",
+                                       "search", "destroy", "serialize", NULL};
+    enum {INSERT, CONTAINS, COUNT, REMOVE, RENAME, SEARCH, DESTROY, SERIALIZE};
     int operation;
     if (objc < 2) {
-        Tcl_WrongNumArgs(interp, 1, objv, "insert|contains|search|destroy|serialize ?args?");
+        Tcl_WrongNumArgs(interp, 1, objv, "insert|contains|count|remove|rename|search|destroy|serialize ?args?");
         return TCL_ERROR;
     }
     if (Tcl_GetIndexFromObj(interp, objv[1], operations, "operation", TCL_EXACT, &operation) != TCL_OK) {
@@ -63,6 +64,14 @@ static int trie_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
         if (objc != 2) { Tcl_WrongNumArgs(interp, 2, objv, NULL); return TCL_ERROR; }
         return Tcl_DeleteCommand(interp, Tcl_GetString(objv[0]));
     }
+    if (operation == RENAME) {
+        if (objc != 4) { Tcl_WrongNumArgs(interp, 2, objv, "from to"); return TCL_ERROR; }
+        const char *from = get_key(interp, objv[2]);
+        if (!from) { return TCL_ERROR; }
+        const char *to = get_key(interp, objv[3]);
+        if (!to) { return TCL_ERROR; }
+        return ttrie_rename(data, from, to) == 0 ? TCL_OK : error(interp, "cannot rename trie key");
+    }
     if (objc != 3 && !(operation == SEARCH && objc == 4)) {
         Tcl_WrongNumArgs(interp, 2, objv, operation == SEARCH ? "query ?max_distance?" : "key");
         return TCL_ERROR;
@@ -70,11 +79,18 @@ static int trie_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
     const char *key = get_key(interp, objv[2]);
     if (!key) { return TCL_ERROR; }
     if (operation == INSERT) {
-        return ttrie_insert(data, key) == 0 ? TCL_OK : error(interp, "cannot allocate trie entry");
+        return ttrie_insert(data, key) == 0 ? TCL_OK : error(interp, "cannot insert trie key");
     }
     if (operation == CONTAINS) {
         Tcl_SetObjResult(interp, Tcl_NewBooleanObj(ttrie_contains(data, key)));
         return TCL_OK;
+    }
+    if (operation == COUNT) {
+        Tcl_SetObjResult(interp, Tcl_NewWideIntObj(ttrie_count(data, key)));
+        return TCL_OK;
+    }
+    if (operation == REMOVE) {
+        return ttrie_remove(data, key) == 0 ? TCL_OK : error(interp, "key is absent from trie");
     }
     int distance = TTRIE_MAX_DISTANCE;
     if (objc == 4 && Tcl_GetIntFromObj(interp, objv[3], &distance) != TCL_OK) { return TCL_ERROR; }
@@ -89,8 +105,10 @@ static int trie_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
     return status ? error(interp, "trie search failed") : TCL_OK;
 }
 
+typedef ttrie *(*trie_constructor)(void);
+
 static int create_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
-    (void)data;
+    trie_constructor create = *(trie_constructor *)data;
     if (objc != 2 && objc != 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "command_name ?keys?");
         return TCL_ERROR;
@@ -104,13 +122,13 @@ static int create_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj
     Tcl_Size count = 0;
     Tcl_Obj **keys = NULL;
     if (objc == 3 && Tcl_ListObjGetElements(interp, objv[2], &count, &keys) != TCL_OK) { return TCL_ERROR; }
-    ttrie *trie = ttrie_create();
+    ttrie *trie = create();
     if (!trie) { return error(interp, "cannot allocate trie"); }
     for (Tcl_Size i = 0; i < count; ++i) {
         const char *key = get_key(interp, keys[i]);
         if (!key || ttrie_insert(trie, key) != 0) {
             ttrie_destroy(trie);
-            return key ? error(interp, "cannot allocate trie entry") : TCL_ERROR;
+            return key ? error(interp, "cannot insert trie key") : TCL_ERROR;
         }
     }
     // Install only after every key has been validated and inserted.
@@ -149,7 +167,10 @@ DLLEXPORT int Ttrie_Init(Tcl_Interp *interp) {
 #endif
     if (!Tcl_FindNamespace(interp, "::ttrie", NULL, 0) &&
         !Tcl_CreateNamespace(interp, "::ttrie", NULL, NULL)) { return TCL_ERROR; }
-    Tcl_CreateObjCommand(interp, "::ttrie::create", create_command, NULL, NULL);
+    static trie_constructor create_set = ttrie_create;
+    static trie_constructor create_counted = ttrie_create_counted;
+    Tcl_CreateObjCommand(interp, "::ttrie::create", create_command, &create_set, NULL);
+    Tcl_CreateObjCommand(interp, "::ttrie::create_counted", create_command, &create_counted, NULL);
     Tcl_CreateObjCommand(interp, "::ttrie::load", load_command, NULL, NULL);
     return Tcl_PkgProvide(interp, "ttrie", TTRIE_VERSION);
 }

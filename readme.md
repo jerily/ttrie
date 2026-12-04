@@ -6,7 +6,7 @@ String trie with exact lookup and fuzzy search for C and Tcl.
 
 - Return all matches within Levenshtein distance 0–2, sorted by distance then byte order.
 - Preserve case and punctuation. Distance counts byte insertions, deletions and substitutions; transpositions cost two edits.
-- Accept nonempty keys and queries up to 255 bytes. Duplicate inserts are idempotent.
+- Accept nonempty keys and queries up to 255 bytes. The default trie deduplicates keys. A counted trie tracks each insertion.
 - Keep application policy and registry access in callers. The C library has no Tcl dependency.
 
 ## Tcl
@@ -27,6 +27,22 @@ existing commands. `search query ?max_distance?` defaults to 2 and returns a lis
 of dictionaries; no matches returns an empty list. Commands own their trie and
 release it on deletion or interpreter teardown. Tcl keys use UTF-8 byte distance,
 not Unicode character distance, and cannot contain NUL.
+
+```tcl
+package require ttrie 0.2.1
+set trie [::ttrie::create_counted titles {Atlas Atlas {Atlas Maps}}]
+$trie rename Atlas Orion
+$trie count Atlas       ;# 1
+$trie remove Atlas
+$trie contains Atlas    ;# 0
+$trie count {Atlas Maps} ;# 1
+$trie destroy
+```
+
+`count key` returns the number of occurrences, up to 4294967295. Search returns
+each matching key once. `remove key` and `rename from to` act on one occurrence
+and report an error if the source is missing. In the default trie, renaming to
+an existing key merges the two keys.
 
 ## Build
 
@@ -57,7 +73,7 @@ Link both `libttrie.a` and `libttrie_core.a` when embedding the wrapper.
 ## C API
 
 ```cmake
-find_package(ttrie 0.1 CONFIG REQUIRED)
+find_package(ttrie 0.2 CONFIG REQUIRED)
 target_link_libraries(your_target PRIVATE ttrie::core)
 ```
 
@@ -67,6 +83,11 @@ calls a visitor for each matching name and distance; a nonzero visitor return
 stops the search and is propagated. Keys passed to visitors are borrowed only
 for that call. Insert/search return `-1` for invalid input; insert also returns
 `-1` on allocation failure. Creation returns NULL on allocation failure.
+
+Use `ttrie_create_counted` to count insertions and `ttrie_count` to read a count.
+`ttrie_remove` and `ttrie_rename` return 0 on success and -1 on failure. Inserting
+or renaming into a counted key at `UINT32_MAX` fails. A rename to the same key
+succeeds if the key exists.
 
 Children remain in byte order. Fuzzy lookup carries a dynamic-programming row
 along each trie branch and prunes prefixes outside the distance bound. Up to two
@@ -95,13 +116,20 @@ snapshot, rejecting existing commands and malformed or unknown-format data.
 Read and write snapshots with binary channels (`open path wb` / `open path rb`).
 The caller owns file IO; loading never evaluates Tcl or rebuilds the index.
 
-The C API exposes `ttrie_serialize` and `ttrie_load`; free serialized buffers
-with `free()`. Serialization is deterministic. Format version 1 uses explicit
-bytes, independent of pointer size, alignment and host byte order. Tcl snapshots
-are limited to INT_MAX bytes.
-The eight-byte header is `54 54 52 49 45 00 01 00`, followed by a big-endian
-32-bit node count (at most UINT32_MAX). Each following
-three-byte record is depth (1–255), key byte, and terminal flag (0/1), in
-preorder with siblings sorted by unsigned byte. Empty tries have zero nodes.
-Loading validates the count, depth transitions, byte ordering and flags before
-publishing the command; subsequent insertions work normally.
+**Existing v1 exports load directly without migration.** Default tries still write
+v1, including after loading an old export. Counted tries write v2, which requires
+ttrie 0.2.1 or later. To recover historical duplicate counts, build a counted
+trie once from the original entries.
+
+The header contains the six bytes `54 54 52 49 45 00`, a version byte, a reserved
+zero byte and a big-endian 32-bit node count. Records follow in preorder, with
+siblings sorted by unsigned byte. Empty tries have zero records.
+
+| Version | Bytes per node | Record |
+| --- | --- | --- |
+| 1 | 3 | Depth (1–255), key byte, terminal flag (0 or 1) |
+| 2 | 6 | Depth (1–255), key byte, big-endian 32-bit occurrence count |
+
+Both formats are deterministic and portable. Tcl snapshots are limited to
+`INT_MAX` bytes. In C, use `ttrie_serialize` and `ttrie_load`, and release
+serialized buffers with `free()`.

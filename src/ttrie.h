@@ -2,6 +2,7 @@
 #define TTRIE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,6 +16,8 @@ typedef struct ttrie ttrie;
 typedef int (*ttrie_visitor)(const char *key, int distance, void *context);
 
 ttrie *ttrie_create(void);
+/* Each successful insertion in a counted trie adds one occurrence. */
+ttrie *ttrie_create_counted(void);
 void ttrie_destroy(ttrie *trie);
 /* Versioned, portable node snapshot. Caller frees the serialized buffer with
  * free(). Load restores nodes directly. NULL means invalid input or allocation
@@ -24,6 +27,12 @@ ttrie *ttrie_load(const void *bytes, size_t length);
 /* Nonempty, NUL-terminated byte strings of at most TTRIE_MAX_LENGTH bytes. */
 int ttrie_insert(ttrie *trie, const char *key);
 int ttrie_contains(const ttrie *trie, const char *key);
+/* Returns zero for missing or invalid keys. Set tries return 0 or 1. */
+uint32_t ttrie_count(const ttrie *trie, const char *key);
+/* Remove or move one occurrence. Both return 0 on success and -1 on failure.
+ * A missing source is an error. In a set, renaming to an existing key merges it. */
+int ttrie_remove(ttrie *trie, const char *key);
+int ttrie_rename(ttrie *trie, const char *from, const char *to);
 /* All matches, ordered by distance then unsigned-byte lexical order.
  * Returns 0 on success, -1 for invalid input, or the visitor's nonzero result.
  * Distances are Levenshtein (insert/delete/substitute), from 0 through 2. */

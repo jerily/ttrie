@@ -7,12 +7,15 @@
 
 typedef struct node {
     unsigned char byte;
-    bool terminal;
+    uint32_t count;  /* Occurrences of the complete key ending here. */
     struct node *child;
     struct node *next;
 } node;
 
-struct ttrie { node root; };
+struct ttrie {
+    node root;
+    bool counted;
+};
 
 static size_t key_length(const char *key) {
     if (!key) { return 0; }
@@ -24,6 +27,12 @@ static size_t key_length(const char *key) {
 
 ttrie *ttrie_create(void) {
     return calloc(1, sizeof(ttrie));
+}
+
+ttrie *ttrie_create_counted(void) {
+    ttrie *trie = ttrie_create();
+    if (trie) { trie->counted = true; }
+    return trie;
 }
 
 static void destroy_nodes(node *current) {
@@ -42,26 +51,50 @@ void ttrie_destroy(ttrie *trie) {
     }
 }
 
+/* Return the link containing this byte, or the place to insert it. */
+static node **child_slot(node **link, unsigned char byte) {
+    while (*link && (*link)->byte < byte) { link = &(*link)->next; }
+    return link;
+}
+
+/* Build off-tree so allocation failure cannot leave a partial insertion. */
+static node *new_suffix(const unsigned char *key) {
+    node *entry = calloc(1, sizeof(*entry));
+    if (!entry) { return NULL; }
+    entry->byte = *key;
+    if (key[1]) {
+        entry->child = new_suffix(key + 1);
+        if (!entry->child) { free(entry); return NULL; }
+    } else {
+        entry->count = 1;
+    }
+    return entry;
+}
+
 int ttrie_insert(ttrie *trie, const char *key) {
     if (!trie || !key_length(key)) { return -1; }
     node *parent = &trie->root;
     for (const unsigned char *p = (const unsigned char *)key; *p; ++p) {
-        node **link = &parent->child;
-        while (*link && (*link)->byte < *p) { link = &(*link)->next; }
-        if (!*link || (*link)->byte != *p) {
-            node *created = calloc(1, sizeof(node));
-            if (!created) { return -1; }
-            created->byte = *p;
-            created->next = *link;
-            *link = created;
+        node **slot = child_slot(&parent->child, *p);
+        if (!*slot || (*slot)->byte != *p) {
+            node *branch = new_suffix(p);
+            if (!branch) { return -1; }
+            branch->next = *slot;
+            *slot = branch;
+            return 0;
         }
-        parent = *link;
+        parent = *slot;
     }
-    parent->terminal = true;
+    if (trie->counted) {
+        if (parent->count == UINT32_MAX) { return -1; }
+        ++parent->count;
+    } else {
+        parent->count = 1;
+    }
     return 0;
 }
 
-int ttrie_contains(const ttrie *trie, const char *key) {
+uint32_t ttrie_count(const ttrie *trie, const char *key) {
     if (!trie || !key_length(key)) { return 0; }
     const node *parent = &trie->root;
     for (const unsigned char *p = (const unsigned char *)key; *p; ++p) {
@@ -70,26 +103,89 @@ int ttrie_contains(const ttrie *trie, const char *key) {
         if (!child || child->byte != *p) { return 0; }
         parent = child;
     }
-    return parent->terminal;
+    return parent->count;
 }
 
-static const unsigned char snapshot_header[8] = {'T', 'T', 'R', 'I', 'E', 0, 1, 0};
+int ttrie_contains(const ttrie *trie, const char *key) {
+    return ttrie_count(trie, key) != 0;
+}
 
-static int count_nodes(const node *current, size_t *length) {
-    for (; current; current = current->next) {
-        if (*length > SIZE_MAX - 3) { return -1; }
-        *length += 3;
-        if (count_nodes(current->child, length)) { return -1; }
+static int remove_one(node **siblings, const unsigned char *key) {
+    node **slot = child_slot(siblings, *key);
+    node *entry = *slot;
+    if (!entry || entry->byte != *key) { return -1; }
+    if (key[1]) {
+        if (remove_one(&entry->child, key + 1)) { return -1; }
+    } else {
+        if (!entry->count) { return -1; }
+        --entry->count;
+    }
+    if (!entry->count && !entry->child) {
+        *slot = entry->next;
+        free(entry);
     }
     return 0;
 }
 
-static unsigned char *write_nodes(const node *current, unsigned char depth, unsigned char *out) {
-    for (; current; current = current->next) {
-        *out++ = depth;
-        *out++ = current->byte;
-        *out++ = current->terminal;
-        out = write_nodes(current->child, (unsigned char)(depth + 1), out);
+int ttrie_remove(ttrie *trie, const char *key) {
+    if (!trie || !key_length(key)) { return -1; }
+    return remove_one(&trie->root.child, (const unsigned char *)key);
+}
+
+int ttrie_rename(ttrie *trie, const char *from, const char *to) {
+    if (!ttrie_contains(trie, from) || !key_length(to)) { return -1; }
+    if (strcmp(from, to) == 0) { return 0; }
+
+    /* Only insertion can fail now. Removal of the known source allocates nothing. */
+    if (ttrie_insert(trie, to)) { return -1; }
+    return remove_one(&trie->root.child, (const unsigned char *)from);
+}
+
+static const unsigned char snapshot_magic[] = {'T', 'T', 'R', 'I', 'E', 0};
+enum {
+    SNAPSHOT_SET_VERSION = 1,
+    SNAPSHOT_COUNTED_VERSION = 2,
+    SNAPSHOT_SET_RECORD_BYTES = 3,      /* depth, byte, terminal flag */
+    SNAPSHOT_COUNTED_RECORD_BYTES = 6,  /* depth, byte, big-endian count */
+    SNAPSHOT_VERSION_OFFSET = sizeof(snapshot_magic),
+    SNAPSHOT_RESERVED_OFFSET,
+    SNAPSHOT_NODE_COUNT_OFFSET,
+    SNAPSHOT_HEADER_BYTES = SNAPSHOT_NODE_COUNT_OFFSET + 4
+};
+
+static uint32_t read_u32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void write_u32(unsigned char *p, uint32_t value) {
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+static bool measure(const node *entry, size_t width, size_t *size) {
+    for (; entry; entry = entry->next) {
+        if (*size > SIZE_MAX - width) { return false; }
+        *size += width;
+        if (!measure(entry->child, width, size)) { return false; }
+    }
+    return true;
+}
+
+static unsigned char *write_nodes(const node *entry, unsigned depth,
+                                  bool counted, unsigned char *out) {
+    for (; entry; entry = entry->next) {
+        *out++ = (unsigned char)depth;
+        *out++ = entry->byte;
+        if (counted) {
+            write_u32(out, entry->count);
+            out += 4;
+        } else {
+            *out++ = (unsigned char)entry->count;
+        }
+        out = write_nodes(entry->child, depth + 1, counted, out);
     }
     return out;
 }
@@ -97,51 +193,66 @@ static unsigned char *write_nodes(const node *current, unsigned char depth, unsi
 unsigned char *ttrie_serialize(const ttrie *trie, size_t *length) {
     if (!length) { return NULL; }
     *length = 0;
-    size_t size = 12;
-    if (!trie || count_nodes(trie->root.child, &size) || (size - 12) / 3 > UINT32_MAX) { return NULL; }
+    if (!trie) { return NULL; }
+    size_t width = trie->counted ? SNAPSHOT_COUNTED_RECORD_BYTES : SNAPSHOT_SET_RECORD_BYTES;
+    size_t size = SNAPSHOT_HEADER_BYTES;
+    if (!measure(trie->root.child, width, &size)) { return NULL; }
+    size_t nodes = (size - SNAPSHOT_HEADER_BYTES) / width;
+    if (nodes > UINT32_MAX) { return NULL; }
     unsigned char *bytes = malloc(size);
     if (!bytes) { return NULL; }
-    memcpy(bytes, snapshot_header, sizeof(snapshot_header));
-    uint32_t count = (uint32_t)((size - 12) / 3);
-    for (int i = 11; i >= 8; --i) { bytes[i] = (unsigned char)count; count >>= 8; }
-    write_nodes(trie->root.child, 1, bytes + 12);
+    memcpy(bytes, snapshot_magic, sizeof(snapshot_magic));
+    bytes[SNAPSHOT_VERSION_OFFSET] = trie->counted ? SNAPSHOT_COUNTED_VERSION : SNAPSHOT_SET_VERSION;
+    bytes[SNAPSHOT_RESERVED_OFFSET] = 0;
+    write_u32(bytes + SNAPSHOT_NODE_COUNT_OFFSET, (uint32_t)nodes);
+    write_nodes(trie->root.child, 1, trie->counted, bytes + SNAPSHOT_HEADER_BYTES);
     *length = size;
     return bytes;
 }
 
 ttrie *ttrie_load(const void *data, size_t length) {
     const unsigned char *bytes = data;
-    if (!bytes || length < 12 ||
-        memcmp(bytes, snapshot_header, sizeof(snapshot_header)) ||
-        (length - 12) % 3) { return NULL; }
-    uint32_t count = ((uint32_t)bytes[8] << 24) | ((uint32_t)bytes[9] << 16) |
-                     ((uint32_t)bytes[10] << 8) | bytes[11];
-    if ((length - 12) / 3 != count) { return NULL; }
-    ttrie *trie = ttrie_create();
+    if (!bytes || length < SNAPSHOT_HEADER_BYTES ||
+        memcmp(bytes, snapshot_magic, sizeof(snapshot_magic)) ||
+        bytes[SNAPSHOT_RESERVED_OFFSET] != 0) { return NULL; }
+
+    /* The version determines both the record layout and how future inserts behave. */
+    unsigned version = bytes[SNAPSHOT_VERSION_OFFSET];
+    if (version != SNAPSHOT_SET_VERSION && version != SNAPSHOT_COUNTED_VERSION) { return NULL; }
+    bool counted = version == SNAPSHOT_COUNTED_VERSION;
+    size_t width = counted ? SNAPSHOT_COUNTED_RECORD_BYTES : SNAPSHOT_SET_RECORD_BYTES;
+    size_t payload = length - SNAPSHOT_HEADER_BYTES;
+    if (payload % width || payload / width != read_u32(bytes + SNAPSHOT_NODE_COUNT_OFFSET)) {
+        return NULL;
+    }
+
+    ttrie *trie = counted ? ttrie_create_counted() : ttrie_create();
     if (!trie) { return NULL; }
-    node *parents[TTRIE_MAX_LENGTH + 1] = {&trie->root};
-    node *last[TTRIE_MAX_LENGTH + 1] = {0};
-    unsigned int previous_depth = 0;
-    for (size_t offset = 12; offset < length; offset += 3) {
-        unsigned int depth = bytes[offset];
-        unsigned char byte = bytes[offset + 1], terminal = bytes[offset + 2];
-        if (!depth || depth > previous_depth + 1 || !byte || terminal > 1 ||
-            (last[depth - 1] && last[depth - 1]->byte >= byte)) {
-            ttrie_destroy(trie);
-            return NULL;
-        }
-        node *created = calloc(1, sizeof(node));
-        if (!created) { ttrie_destroy(trie); return NULL; }
-        created->byte = byte;
-        created->terminal = terminal;
-        if (last[depth - 1]) { last[depth - 1]->next = created; }
-        else { parents[depth - 1]->child = created; }
-        last[depth - 1] = created;
-        parents[depth] = created;
-        last[depth] = NULL;
+    /* In preorder, descending one level starts a child list. Returning to a
+     * visited depth appends a sibling after the last node at that depth. */
+    node *path[TTRIE_MAX_LENGTH + 1] = {&trie->root};
+    unsigned previous_depth = 0;
+    for (size_t offset = SNAPSHOT_HEADER_BYTES; offset < length; offset += width) {
+        const unsigned char *record = bytes + offset;
+        unsigned depth = record[0];
+        unsigned char byte = record[1];
+        uint32_t count = counted ? read_u32(record + 2) : record[2];
+        if (!depth || depth > previous_depth + 1 || !byte || (!counted && count > 1)) { goto fail; }
+        node *sibling = depth <= previous_depth ? path[depth] : NULL;
+        if (sibling && sibling->byte >= byte) { goto fail; }
+        node *entry = calloc(1, sizeof(*entry));
+        if (!entry) { goto fail; }
+        entry->byte = byte;
+        entry->count = count;
+        if (sibling) { sibling->next = entry; }
+        else { path[depth - 1]->child = entry; }
+        path[depth] = entry;
         previous_depth = depth;
     }
     return trie;
+fail:
+    ttrie_destroy(trie);
+    return NULL;
 }
 
 typedef struct {
@@ -166,7 +277,7 @@ static int visit_matches(const node *current, const uint16_t *previous,
         best = minimum(best, row[i]);
     }
     state->key[depth - 1] = (char)current->byte;
-    if (current->terminal && row[state->length] == state->distance) {
+    if (current->count && row[state->length] == state->distance) {
         state->key[depth] = '\0';
         int status = state->visitor(state->key, state->distance, state->context);
         if (status) { return status; }

@@ -1,5 +1,5 @@
 package require tcltest 2
-package require ttrie 0.1.0
+package require ttrie 0.2.1
 namespace import ::tcltest::test
 
 test search-1 {All distances and deterministic ties; duplicates are idempotent} -body {
@@ -39,7 +39,8 @@ test validation-1 {Reject invalid inputs without replacing existing commands} -b
     foreach command [list {::ttrie::create names} {::ttrie::create bad {ok {}}} \
         [list names insert [string repeat a 256]] [list names insert "a\u0000b"] \
         {names search {}} {names search a -1} {names search a 3} {names search a nope} \
-        {names search} {names insert a b} {names destroy extra}] {
+        {names search} {names insert a b} {names destroy extra} {names count} {names remove a b} \
+        {names rename abc} {names rename abc {}} {names rename abc x y}] {
         lappend result [catch $command]
     }
     lappend result [names contains abc] [expr {![llength [info commands bad]]}]
@@ -122,7 +123,7 @@ test snapshot-3 {Invalid data and command collisions do not publish or replace c
     set bytes [original serialize]
     set rejected {}
     foreach invalid [list {} [string range $bytes 0 5] [string range $bytes 0 end-1] \
-            [string replace $bytes 6 6 [binary format c 2]] $bytes\x00] {
+            [string replace $bytes 6 6 [binary format c 3]] $bytes\x00] {
         lappend rejected [catch {::ttrie::load bad $invalid}]
     }
     lappend rejected [catch {::ttrie::load original $bytes}] \
@@ -149,6 +150,55 @@ test snapshot-5 {Loaded tries support further insertion} -body {
     restored destroy
     set result
 } -result {1 1 0}
+
+test snapshot-legacy {A v1 export retains set semantics and identical bytes} -body {
+    set bytes [binary decode hex 545452494500010000000003016101026201017a01]
+    ::ttrie::load names $bytes
+    names insert a
+    set result [list [names count a] [expr {[names serialize] eq $bytes}]]
+    names rename a z
+    lappend result [names count z] [names count ab] [names count a]
+} -cleanup {names destroy} -result {1 1 1 1 0}
+
+test counted-1 {Each occurrence survives export and search returns each key once} -body {
+    ::ttrie::create_counted names {atlas atlas {atlas maps} orion}
+    ::ttrie::load copy [names serialize]
+    set result [list [copy count atlas] [copy search atles 1]]
+    copy rename atlas orion
+    lappend result [copy count atlas] [copy count orion]
+    copy remove atlas
+    lappend result [copy contains atlas] [copy count {atlas maps}]
+    lappend result [catch {copy remove atlas}] [catch {copy rename missing new}]
+    copy insert orion
+    lappend result [copy count orion]
+} -cleanup {names destroy; copy destroy} -result {2 {{name atlas distance 1}} 1 2 0 1 1 1 3}
+
+test counted-2 {Removing the last occurrence prunes its branch and preserves counted mode} -body {
+    ::ttrie::create_counted names {a a ab b}
+    set result [list [binary encode hex [names serialize]]]
+    foreach key {a ab a b} {names remove $key}
+    lappend result [binary encode hex [names serialize]]
+    ::ttrie::load copy [names serialize]
+    copy insert b
+    copy insert b
+    lappend result [copy count b]
+} -cleanup {names destroy; copy destroy} -result [list \
+    545452494500020000000003016100000002026200000001016200000001 545452494500020000000000 2]
+
+test counted-invalid {Reject malformed v2 records before installing the command} -body {
+    set header 545452494500020000000002
+    foreach records {
+        016100000001
+        016100000001036200000001
+        016100000001016100000001
+        016100000001010000000001
+    } {
+        if {![catch {::ttrie::load bad [binary decode hex $header$records]}]} {
+            error "accepted invalid records"
+        }
+    }
+    info commands bad
+} -result {}
 
 test snapshot-boundary {Maximum input length survives serialization} -body {
     set value [string repeat a 255]
