@@ -1,6 +1,8 @@
 package require tcltest 2
-package require ttrie 0.2.1
+package require -exact ttrie 0.3.0
 namespace import ::tcltest::test
+::tcltest::testConstraint tcl9 [package vsatisfies [info patchlevel] 9]
+::tcltest::testConstraint tcl8 [package vsatisfies [info patchlevel] 8]
 
 test search-1 {All distances and deterministic ties; duplicates are idempotent} -body {
     set trie [::ttrie::create names {tk tclx tcl tcl abc tcl-tk}]
@@ -90,6 +92,51 @@ test reference-1 {Exhaustive insertions, deletions, substitutions and pruning} -
     return ok
 } -result ok
 
+test search-unit-1 {Byte default and explicit code-point distance} -constraints tcl9 -body {
+    ::ttrie::create names {café}
+    list [names search cafe 1] [names search cafe 1 -unit byte] \
+        [names search cafe 1 -unit codepoint] [names search café 0 -unit codepoint]
+} -cleanup {names destroy} -result {{} {} {{name café distance 1}} {{name café distance 0}}}
+
+test search-unit-2 {Unicode distances and ordering across both snapshot formats} -constraints tcl9 -body {
+    set keys [lsort [list e é "e\u0301" 中 中文 😀 😁 a😀 😀a "\U0010ffff"]]
+    foreach create {::ttrie::create ::ttrie::create_counted} {
+        $create original [concat [lreverse $keys] é]
+        ::ttrie::load names [original serialize]
+        original destroy
+        foreach query [concat $keys [list "😀\u0301" a中]] {
+            set expected {}
+            foreach key $keys {
+                set d [distance $key $query]
+                if {$d <= 2} {lappend expected [list name $key distance $d]}
+            }
+            if {[names search $query -unit codepoint] ne [lsort -integer -index 3 $expected]} {
+                error "unexpected matches for $query"
+            }
+        }
+        names destroy
+    }
+    return ok
+} -cleanup {catch {names destroy}; catch {original destroy}} -result ok
+
+test search-unit-3 {Malformed UTF-8 keys from C snapshots do not match} -constraints tcl9 -body {
+    # Include a truncated prefix, its valid descendant, an overlong sequence,
+    # a surrogate and an isolated continuation byte.
+    set records {016101 018001 01c000 028001 01c301 02a901 01ed00 02a000 038001}
+    ::ttrie::load names [binary decode hex 545452494500010000000009[join $records {}]]
+    names search a 1 -unit codepoint
+} -cleanup {names destroy} -result {{name a distance 0} {name é distance 1}}
+
+test search-unit-4 {Accept -unit as a query and reject invalid options} -constraints tcl9 -body {
+    ::ttrie::create names {-unit}
+    list [names search -unit 0 -unit codepoint] [catch {names search a -unit code}] \
+        [catch {names search a 1 -units byte}] [catch {names search a 3 -unit codepoint}]
+} -cleanup {names destroy} -result {{{name -unit distance 0}} 1 1 1}
+
+test search-unit-8.6 {Tcl 8.6 retains the byte search signature} -constraints tcl8 -body {
+    ::ttrie::create names {café}
+    list [names search cafe 1] [catch {names search cafe 1 -unit codepoint}]
+} -cleanup {names destroy} -result {{} 1}
 
 test snapshot-1 {Portable format has deterministic bytes} -body {
     ::ttrie::create original {a}

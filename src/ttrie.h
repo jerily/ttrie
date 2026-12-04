@@ -39,6 +39,17 @@ int ttrie_rename(ttrie *trie, const char *from, const char *to);
 int ttrie_search(const ttrie *trie, const char *query, int max_distance,
                  ttrie_visitor visitor, void *context);
 
+enum { TTRIE_UNIT_INVALID = -2, TTRIE_UNIT_INCOMPLETE = -1 };
+/* Decode a nonempty prefix of one unit. Return its nonnegative value, or one
+ * of the statuses above. The prefix is length-delimited. Each unit must have
+ * a unique byte spelling so exact lookup can use the original key. */
+typedef int32_t (*ttrie_decode_unit)(const char *bytes, size_t length, void *context);
+/* Same limits, ordering and visitor contract as ttrie_search. A NULL decoder
+ * selects bytes. Malformed queries return -1 and malformed keys are skipped. */
+int ttrie_search_units(const ttrie *trie, const char *query, int max_distance,
+                       ttrie_decode_unit decode, void *decode_context,
+                       ttrie_visitor visitor, void *context);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,15 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DTCL_INCLUDE_PATH=/usr/include/tcl8.6
       - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure
+  tcl9:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates cmake git tcl9.0-dev
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTCL_INCLUDE_PATH=/usr/include/tcl9.0
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure
   core:
     runs-on: ubuntu-24.04
     steps:
