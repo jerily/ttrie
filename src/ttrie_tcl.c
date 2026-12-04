@@ -2,7 +2,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#include "ttrie.h"
+#include "ttrieInt.h"
 
 #if TCL_MAJOR_VERSION < 9
 typedef int Tcl_Size;
@@ -40,21 +40,31 @@ static int append_match(const char *key, int distance, void *context) {
 }
 
 #if TCL_MAJOR_VERSION >= 9
-static int32_t decode_codepoint(const char *bytes, size_t length, void *utf8) {
-    if (!Tcl_UtfCharComplete(bytes, (Tcl_Size)length)) { return TTRIE_UNIT_INCOMPLETE; }
+static int encode_scalar(uint32_t ch, char *out) {
+    if (!ch || ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff)) { return 0; }
+    return Tcl_UniCharToUtf((int)ch, out);
+}
 
-    /* UtfToUniChar accepts some malformed bytes. Validate external UTF-8
-     * first because a trie may contain arbitrary keys from a C caller. */
-    char text[TCL_UTF_MAX + 1];
-    const int flags = TCL_ENCODING_START | TCL_ENCODING_END | TCL_ENCODING_PROFILE_STRICT;
-    int chars;
-    if (Tcl_ExternalToUtf(NULL, utf8, bytes, (Tcl_Size)length, flags, NULL,
-                          text, sizeof(text), NULL, NULL, &chars) != TCL_OK || chars != 1) {
-        return TTRIE_UNIT_INVALID;
-    }
+static int decode_scalar(const char *bytes, size_t remaining, uint32_t *out) {
+    if (!Tcl_UtfCharComplete(bytes, (Tcl_Size)remaining)) { return 0; }
     Tcl_UniChar ch;
-    Tcl_UtfToUniChar(text, &ch);
-    return (int32_t)ch;
+    int n = Tcl_UtfToUniChar(bytes, &ch);
+    char canonical[TCL_UTF_MAX];
+    /* Tcl also decodes malformed input using fallback characters. Only accept
+     * the canonical UTF-8 spelling of a non-NUL scalar. */
+    if (encode_scalar((uint32_t)ch, canonical) != n || memcmp(bytes, canonical, (size_t)n)) { return 0; }
+    *out = (uint32_t)ch;
+    return n;
+}
+
+static const ttrie_codec unicode_codec = {decode_scalar, encode_scalar};
+
+static int parse_unit(Tcl_Interp *interp, Tcl_Obj *value, const ttrie_codec **codec) {
+    static const char *const units[] = {"byte", "codepoint", NULL};
+    int selected;
+    if (Tcl_GetIndexFromObj(interp, value, units, "unit", TCL_EXACT, &selected) != TCL_OK) { return TCL_ERROR; }
+    *codec = selected ? &unicode_codec : NULL;
+    return TCL_OK;
 }
 #endif
 
@@ -92,20 +102,14 @@ static int trie_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
         if (!to) { return TCL_ERROR; }
         return ttrie_rename(data, from, to) == 0 ? TCL_OK : error(interp, "cannot rename trie key");
     }
-    ttrie_decode_unit decode = NULL;
     const char *search_args = "query ?max_distance?";
 #if TCL_MAJOR_VERSION >= 9
     search_args = "query ?max_distance? ?-unit byte|codepoint?";
     if (operation == SEARCH && (objc == 5 || objc == 6)) {
-        static const char *const options[] = {"-unit", NULL};
-        static const char *const units[] = {"byte", "codepoint", NULL};
-        enum {BYTE_UNIT, CODEPOINT_UNIT};
-        int option, selected;
-        if (Tcl_GetIndexFromObj(interp, objv[objc - 2], options, "option", TCL_EXACT, &option) != TCL_OK ||
-            Tcl_GetIndexFromObj(interp, objv[objc - 1], units, "unit", TCL_EXACT, &selected) != TCL_OK) {
-            return TCL_ERROR;
-        }
-        if (selected == CODEPOINT_UNIT) { decode = decode_codepoint; }
+        const ttrie_codec *requested;
+        if (strcmp(Tcl_GetString(objv[objc - 2]), "-unit")) { return error(interp, "expected -unit"); }
+        if (parse_unit(interp, objv[objc - 1], &requested) != TCL_OK) { return TCL_ERROR; }
+        if ((requested != NULL) != ttrie_is_codepoint(data)) { return error(interp, "search unit must match the trie unit"); }
         objc -= 2;
     }
 #endif
@@ -134,27 +138,42 @@ static int trie_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
     if (distance < 0 || distance > TTRIE_MAX_DISTANCE) {
         return error(interp, "max_distance must be 0, 1 or 2");
     }
-    Tcl_Encoding utf8 = decode ? Tcl_GetEncoding(interp, "utf-8") : NULL;
-    if (decode && !utf8) { return TCL_ERROR; }
     Tcl_Obj *matches = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(matches);
-    int status = ttrie_search_units(data, key, distance, decode, utf8, append_match, matches);
-    if (utf8) { Tcl_FreeEncoding(utf8); }
+    int status = ttrie_search(data, key, distance, append_match, matches);
     if (!status) { Tcl_SetObjResult(interp, matches); }
     Tcl_DecrRefCount(matches);
-    if (decode && status == -1) { return error(interp, "query is not valid UTF-8"); }
+    if (ttrie_is_codepoint(data) && status == -1) { return error(interp, "query is not valid UTF-8"); }
     return status ? error(interp, "trie search failed") : TCL_OK;
 }
 
-typedef ttrie *(*trie_constructor)(void);
-
 static int create_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
-    trie_constructor create = *(trie_constructor *)data;
-    if (objc != 2 && objc != 3) {
-        Tcl_WrongNumArgs(interp, 1, objv, "command_name ?keys?");
+    (void)data;
+    int counted = 0;
+    const ttrie_codec *codec = NULL;
+    Tcl_Size first = 1;
+    while (first < objc) {
+        const char *option = Tcl_GetString(objv[first]);
+        if (!strcmp(option, "--")) { ++first; break; }
+        if (!strcmp(option, "-counted")) { counted = 1; ++first; continue; }
+#if TCL_MAJOR_VERSION >= 9
+        if (!strcmp(option, "-unit")) {
+            if (++first == objc) { return error(interp, "missing value for -unit"); }
+            if (parse_unit(interp, objv[first++], &codec) != TCL_OK) { return TCL_ERROR; }
+            continue;
+        }
+#endif
+        break;
+    }
+    if (objc - first != 1 && objc - first != 2) {
+#if TCL_MAJOR_VERSION >= 9
+        Tcl_WrongNumArgs(interp, 1, objv, "?-counted? ?-unit byte|codepoint? ?--? command_name ?keys?");
+#else
+        Tcl_WrongNumArgs(interp, 1, objv, "?-counted? ?--? command_name ?keys?");
+#endif
         return TCL_ERROR;
     }
-    const char *name = get_key(interp, objv[1]);
+    const char *name = get_key(interp, objv[first]);
     if (!name) { return TCL_ERROR; }
     Tcl_CmdInfo info;
     if (Tcl_GetCommandInfo(interp, name, &info)) {
@@ -162,8 +181,8 @@ static int create_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj
     }
     Tcl_Size count = 0;
     Tcl_Obj **keys = NULL;
-    if (objc == 3 && Tcl_ListObjGetElements(interp, objv[2], &count, &keys) != TCL_OK) { return TCL_ERROR; }
-    ttrie *trie = create();
+    if (objc - first == 2 && Tcl_ListObjGetElements(interp, objv[first + 1], &count, &keys) != TCL_OK) { return TCL_ERROR; }
+    ttrie *trie = ttrie_new(counted, codec);
     if (!trie) { return error(interp, "cannot allocate trie"); }
     for (Tcl_Size i = 0; i < count; ++i) {
         const char *key = get_key(interp, keys[i]);
@@ -190,7 +209,11 @@ static int load_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
     if (Tcl_GetCommandInfo(interp, name, &info)) { return error(interp, "command already exists"); }
     Tcl_Size length;
     const unsigned char *bytes = Tcl_GetByteArrayFromObj(objv[2], &length);
+#if TCL_MAJOR_VERSION >= 9
+    ttrie *index = ttrie_load_index(bytes, (size_t)length, &unicode_codec);
+#else
     ttrie *index = ttrie_load(bytes, (size_t)length);
+#endif
     if (!index) { return error(interp, "invalid index snapshot or allocation failure"); }
     Tcl_Command command = Tcl_CreateObjCommand2(interp, name, trie_command, index, delete_trie);
     if (!command) { ttrie_destroy(index); return TCL_ERROR; }
@@ -208,10 +231,7 @@ DLLEXPORT int Ttrie_Init(Tcl_Interp *interp) {
 #endif
     if (!Tcl_FindNamespace(interp, "::ttrie", NULL, 0) &&
         !Tcl_CreateNamespace(interp, "::ttrie", NULL, NULL)) { return TCL_ERROR; }
-    static trie_constructor create_set = ttrie_create;
-    static trie_constructor create_counted = ttrie_create_counted;
-    Tcl_CreateObjCommand2(interp, "::ttrie::create", create_command, &create_set, NULL);
-    Tcl_CreateObjCommand2(interp, "::ttrie::create_counted", create_command, &create_counted, NULL);
+    Tcl_CreateObjCommand2(interp, "::ttrie::create", create_command, NULL, NULL);
     Tcl_CreateObjCommand2(interp, "::ttrie::load", load_command, NULL, NULL);
     return Tcl_PkgProvide(interp, "ttrie", TTRIE_VERSION);
 }
